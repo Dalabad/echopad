@@ -1,0 +1,48 @@
+name: Release build
+
+# Builds the Windows app and attaches it to the release that triggered the run.
+on:
+  release:
+    types: [published]
+  workflow_dispatch: # manual run: builds and keeps the exe as a workflow artifact only
+
+permissions:
+  contents: write # needed to upload release assets
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # GPUI is a large git dependency; caching cuts later builds from ~20 min to a few.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "release") { "${{ github.event.release.tag_name }}" } else { "dev-${{ github.sha }}".Substring(0, 11) }
+          $name = "echopad-$tag-windows-x64.exe"
+          Copy-Item target/release/echopad.exe $name
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - name: Upload to release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.package.outputs.name }}" --clobber
+
+      - name: Keep as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.name }}
