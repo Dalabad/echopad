@@ -1,0 +1,26 @@
+[package]
+name = "echopad"
+description = "A modern Windows soundboard in Rust (GPUI): hotkeys, images, watched folders"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+imagesize = "0.14.0"
+notify = "9.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+# Windows-only: the app is a Windows GUI; these pull in native libs on Linux.
+[target.'cfg(windows)'.dependencies]
+cpal = "0.18.2"
+global-hotkey = "0.10.0"
+gpui = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v0.233.10" }
+rfd = "0.18.0"
+rodio = "0.23.0"
+tray-icon = "0.27.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
