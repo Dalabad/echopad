@@ -14,7 +14,7 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, KeyDownEvent,
     ObjectFit,
     QuitMode, SharedString, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    PathBuilder, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba, size,
+    AnimationExt, Interpolate, SpringAnimation, SpringConfig, PathBuilder, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -36,6 +36,14 @@ const ICON_DOWNLOAD: &str = "\u{E896}";
 const ICON_VOLUME: &str = "\u{E994}";
 
 const BG: u32 = 0x0a0a0a;
+/// Near-critically damped spring (~150ms settle) for hover and slider state fades.
+const UI_SPRING: SpringConfig = SpringConfig::new(700.0, 55.0, 1.0);
+
+/// Blend two 0xRRGGBB colors; `t` is a spring phase (may overshoot slightly, so clamp).
+fn mix(a: u32, b: u32, t: f32) -> gpui::Rgba {
+    gpui::Rgba::interpolate(rgb(a), rgb(b), t.clamp(0.0, 1.0))
+}
+
 const SURFACE: u32 = 0x111111;
 const SURFACE_HI: u32 = 0x1a1a1a;
 const BORDER: u32 = 0x242424;
@@ -93,6 +101,8 @@ pub struct EchopadApp {
     slider_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
     /// Sound id whose volume slider is being dragged.
     volume_drag: Option<String>,
+    /// Card under the pointer, driving the hover fade.
+    hovered_card: Option<String>,
     /// Newer GitHub release than this build, once the startup check finds one.
     update: Option<Release>,
     /// Icon font in use (see `ICONS_FLUENT`).
@@ -120,6 +130,7 @@ impl EchopadApp {
             watcher: FolderWatcher::new(Duration::from_millis(700)).ok(),
             slider_bounds: Rc::default(),
             volume_drag: None,
+            hovered_card: None,
             update: None,
             icon_font: if cx.text_system().all_font_names().iter().any(|n| n == ICONS_FLUENT) {
                 ICONS_FLUENT.into()
@@ -839,7 +850,7 @@ impl EchopadApp {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
-            .shadow_lg()
+            .shadow(lift_shadow())
             .flex()
             .flex_col()
             // Clicks inside the menu must not reach the card (which would play the sound),
@@ -1043,6 +1054,8 @@ impl EchopadApp {
             .child("☰");
 
         let id_play = id.clone();
+        let id_hover = id.clone();
+        let card_hovered = self.hovered_card.as_deref() == Some(id.as_str());
         let mut card = div()
             .id(SharedString::from(format!("card-{id}")))
             .relative()
@@ -1052,7 +1065,16 @@ impl EchopadApp {
             .border_1()
             .border_color(rgb(if progress.is_some() { CYAN_DIM } else { BORDER }))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(SURFACE_HI)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let was = this.hovered_card.as_deref() == Some(id_hover.as_str());
+                if *hovered && !was {
+                    this.hovered_card = Some(id_hover.clone());
+                    cx.notify();
+                } else if !*hovered && was {
+                    this.hovered_card = None;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 // A click that just ended a rename, or closes an open menu, does not play.
                 if std::mem::take(&mut this.swallow_click) {
@@ -1111,7 +1133,12 @@ impl EchopadApp {
                     .child(deferred(self.card_menu(s, cx)).with_priority(1)),
             );
         }
-        card.into_any_element()
+        card.with_spring(
+            SharedString::from(format!("card-hover-{id}")),
+            SpringAnimation::new(UI_SPRING).to(card_hovered),
+            |card, t| card.bg(mix(SURFACE, SURFACE_HI, t.0)),
+        )
+        .into_any_element()
     }
 
     /// Per-sound gain slider (dB) at the bottom of a card: drag or click to set, double-click
@@ -1123,9 +1150,9 @@ impl EchopadApp {
         let zero = soundvol::fraction(0.0);
         let dragging = self.volume_drag.as_deref() == Some(s.id.as_str());
         let boosted = db > 0.0;
-        let fill = if boosted { AMBER } else { GREEN };
         let bounds_store = self.slider_bounds.clone();
         let bounds_id = id.clone();
+        let id_fx = id.clone();
 
         let track = div()
             .id(SharedString::from(format!("vol-track-{id}")))
@@ -1154,7 +1181,7 @@ impl EchopadApp {
             )
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             // Rail, fill, 100% tick, knob.
-            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)))
+            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)).shadow(recess_shadow()))
             .child(
                 div()
                     .absolute()
@@ -1163,7 +1190,11 @@ impl EchopadApp {
                     .h(px(4.))
                     .w(gpui::relative((frac - zero).abs()))
                     .rounded_full()
-                    .bg(rgb(fill)),
+                    .with_spring(
+                        SharedString::from(format!("vol-fill-{id_fx}")),
+                        SpringAnimation::new(UI_SPRING).to(boosted),
+                        |fill, t| fill.bg(mix(GREEN, AMBER, t.0)),
+                    ),
             )
             .child(div().absolute().left(gpui::relative(zero)).top(px(3.)).w(px(1.)).h(px(10.)).bg(rgb(MUTED)))
             .child(
@@ -1176,7 +1207,11 @@ impl EchopadApp {
                     .rounded_full()
                     .bg(rgb(TEXT))
                     .border_2()
-                    .border_color(rgb(if dragging { CYAN } else { SURFACE })),
+                    .with_spring(
+                        SharedString::from(format!("vol-knob-{id_fx}")),
+                        SpringAnimation::new(UI_SPRING).to(dragging),
+                        |knob, t| knob.border_color(mix(SURFACE, CYAN, t.0)),
+                    ),
             )
             .child(
                 canvas(
@@ -1248,21 +1283,24 @@ impl EchopadApp {
         div().font_family(MONO).text_xs().text_color(rgb(MUTED)).child(text.to_string())
     }
 
-    /// Floating panel with a title row and a ✕ that runs `close`. Callers set the position.
+    /// Floating panel with a title row and, when `close` is set, a ✕ that runs it.
+    /// Callers set the position.
     fn popup(
         &self,
         id: &'static str,
         title: &str,
         cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        close: Option<fn(&mut Self, &mut Context<Self>)>,
     ) -> gpui::Div {
-        let header = div()
+        let mut header = div()
             .flex()
             .items_center()
             .px_2()
             .pb_1()
-            .child(div().flex_1().child(self.label(title)))
-            .child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
+            .child(div().flex_1().child(self.label(title)));
+        if let Some(close) = close {
+            header = header.child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
+        }
         div()
             .absolute()
             .right(px(24.))
@@ -1272,12 +1310,27 @@ impl EchopadApp {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
-            .shadow_lg()
+            .shadow(lift_shadow())
             .flex()
             .flex_col()
             .gap_1()
             .child(header)
     }
+}
+
+/// Drop shadow for floating menus/popups: near-black on the #0a0a0a grid is only visible when
+/// fairly opaque, so a tight contact shadow plus a wide soft one.
+fn lift_shadow() -> Vec<gpui::BoxShadow> {
+    let black = |a: f32| gpui::hsla(0., 0., 0., a);
+    vec![
+        gpui::BoxShadow::new(px(0.), px(2.), black(0.5)).blur_radius(px(4.)),
+        gpui::BoxShadow::new(px(0.), px(10.), black(0.6)).blur_radius(px(24.)).spread_radius(px(-2.)),
+    ]
+}
+
+/// Subtle inset shadow so tracks read as recessed into the card.
+fn recess_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow::new(px(0.), px(1.), gpui::hsla(0., 0., 0., 0.7)).blur_radius(px(2.)).inset()]
 }
 
 fn short(s: &str, max: usize) -> String {
@@ -1296,7 +1349,7 @@ impl Render for EchopadApp {
             window.request_animation_frame();
         }
         let device_label =
-            short(self.config.output_device.as_deref().unwrap_or("Default output"), 26);
+            short(self.config.output_device.as_deref().unwrap_or("Default output"), 39);
         let folders_label = format!("Folders ({})", self.config.watched_folders.len());
 
         let topbar = div()
@@ -1331,11 +1384,17 @@ impl Render for EchopadApp {
             )
             .child(div().flex_1())
             .child(self.label("OUTPUT"))
-            .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
-                t.device_menu_open = !t.device_menu_open;
-                t.folders_menu_open = false;
-                cx.notify();
-            }))
+            .child(
+                // Stops the mouse-down so the root's "click outside closes it" doesn't fire
+                // first and turn this toggle into close-then-reopen.
+                div()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
+                        t.device_menu_open = !t.device_menu_open;
+                        t.folders_menu_open = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -1431,13 +1490,14 @@ impl Render for EchopadApp {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             // Any click outside the rename field saves the rename, and any click outside an
-            // open card menu closes it (the field, the menu and its burger stop propagation).
+            // open card menu or the output-device menu closes it (the field, the menu and its burger stop propagation).
             // Either way the click that follows must not play a sound.
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                     let renaming = this.renaming.is_some();
-                    let menu_open = this.card_menu.take().is_some();
+                    let menu_open = this.card_menu.take().is_some()
+                        | std::mem::take(&mut this.device_menu_open);
                     this.swallow_click = renaming || menu_open;
                     if renaming {
                         this.commit_rename();
@@ -1472,11 +1532,11 @@ impl Render for EchopadApp {
             .child(footer);
 
         if self.device_menu_open {
-            let mut menu = self.popup("device-close", "OUTPUT DEVICE", cx, |t, cx| {
-                t.device_menu_open = false;
-                cx.notify();
-            })
-            .top(px(64.));
+            // No ✕: a click anywhere outside closes it (root mouse-down handler).
+            let mut menu = self
+                .popup("device-close", "OUTPUT DEVICE", cx, None)
+                .top(px(64.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
             if self.outputs.is_empty() {
                 menu = menu.child(
                     div().p_2().text_sm().text_color(rgb(MUTED)).child("No output devices found"),
@@ -1507,10 +1567,16 @@ impl Render for EchopadApp {
 
         if self.folders_menu_open {
             // Bottom-right, above the footer, so it never covers the toolbar buttons.
-            let mut menu = self.popup("folders-close", "WATCHED FOLDERS", cx, |t, cx| {
-                t.folders_menu_open = false;
-                cx.notify();
-            })
+            let mut menu = self
+                .popup(
+                    "folders-close",
+                    "WATCHED FOLDERS",
+                    cx,
+                    Some(|t, cx| {
+                        t.folders_menu_open = false;
+                        cx.notify();
+                    }),
+                )
             .bottom(px(48.));
             if self.config.watched_folders.is_empty() {
                 menu = menu.child(
@@ -1560,7 +1626,8 @@ impl Render for EchopadApp {
 }
 
 fn open_main_window(cx: &mut App, entity: &Entity<EchopadApp>) {
-    let bounds = Bounds::centered(None, size(px(1000.), px(680.)), cx);
+    let width = cardsize::window_width(entity.read(cx).art.0);
+    let bounds = Bounds::centered(None, size(px(width), px(680.)), cx);
     let entity = entity.clone();
     let _ = cx.open_window(
         WindowOptions {

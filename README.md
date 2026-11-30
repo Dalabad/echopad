@@ -17,7 +17,7 @@ Open a card's ☰ menu and pick **Set hotkey…** (or click **Set key** next to 
 1. Install Rust (MSVC toolchain) and Visual Studio Build Tools ("Desktop development with C++").
 2. `cargo run --release` -> `target\release\echopad.exe`
 
-First build is slow (GPUI is a git dependency, pinned to Zed tag `v0.233.10`).
+First build is slow (GPUI is a git dependency, pinned to Zed tag `v1.30.2`).
 
 ## Releases
 Cut a release from GitHub: **Actions → Cut release → Run workflow**, enter the version (e.g. `0.2.1`). It bumps `Cargo.toml`/`Cargo.lock` on `main`, tags `vX.Y.Z`, builds the Windows exe, and publishes the release with the exe attached (only after the build succeeds). The app compares its `Cargo.toml` version to the latest release, so always release through this workflow; the build fails if the tag does not match.
