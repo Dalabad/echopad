@@ -24,6 +24,11 @@ use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+/// Windows' built-in monochrome icon font (Windows 10 and 11).
+const ICONS: &str = "Segoe MDL2 Assets";
+const ICON_FOLDER_OPEN: &str = "\u{E838}";
+const ICON_DELETE: &str = "\u{E74D}";
+
 const BG: u32 = 0x0a0a0a;
 const SURFACE: u32 = 0x111111;
 const SURFACE_HI: u32 = 0x1a1a1a;
@@ -260,6 +265,16 @@ impl EchopadApp {
         self.status = format!("Added {n} sound(s); watching {}", dir.display()).into();
         self.save();
         cx.notify();
+    }
+
+    /// Show a watched folder in Windows Explorer.
+    fn open_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(dir) = self.config.watched_folders.get(idx) else { return };
+        // Explorer's exit code is unreliable (often 1 on success), so only a spawn failure counts.
+        if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
+            self.status = format!("Cannot open {}: {e}", dir.display()).into();
+            cx.notify();
+        }
     }
 
     fn stop_watching(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -612,6 +627,38 @@ impl EchopadApp {
                 f(this, cx)
             }))
             .child(label)
+    }
+
+    /// Small square button showing one icon-font glyph. `danger` turns it amber on hover.
+    fn icon_button(
+        &self,
+        id: SharedString,
+        glyph: &'static str,
+        danger: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_none()
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .font_family(ICONS)
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .hover(move |s| s.bg(rgb(SURFACE_HI)).text_color(rgb(if danger { AMBER } else { TEXT })))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                f(this, cx)
+            }))
+            .child(glyph)
     }
 
     /// One row in a card's burger menu. Closes the menu, then runs `f`.
@@ -1354,10 +1401,17 @@ impl Render for EchopadApp {
                                 .truncate()
                                 .child(dir.display().to_string()),
                         )
-                        .child(self.chip(
-                            SharedString::from(format!("unwatch-{i}")),
-                            "Stop watching".into(),
+                        .child(self.icon_button(
+                            SharedString::from(format!("open-dir-{i}")),
+                            ICON_FOLDER_OPEN,
                             false,
+                            cx,
+                            move |this, cx| this.open_folder(i, cx),
+                        ))
+                        .child(self.icon_button(
+                            SharedString::from(format!("unwatch-{i}")),
+                            ICON_DELETE,
+                            true,
                             cx,
                             move |this, cx| this.stop_watching(i, cx),
                         )),
