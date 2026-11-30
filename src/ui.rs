@@ -6,6 +6,7 @@ use crate::library;
 use crate::model::{Config, Sound};
 use crate::soundvol;
 use crate::textedit::TextEdit;
+use crate::update::{self, Release};
 use crate::watcher::FolderWatcher;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -29,6 +30,7 @@ const ICONS: &str = "Segoe MDL2 Assets";
 const ICON_FOLDER_OPEN: &str = "\u{E838}";
 const ICON_DELETE: &str = "\u{E74D}";
 const ICON_STOP: &str = "\u{E71A}";
+const ICON_DOWNLOAD: &str = "\u{E896}";
 
 const BG: u32 = 0x0a0a0a;
 const SURFACE: u32 = 0x111111;
@@ -88,6 +90,8 @@ pub struct EchopadApp {
     slider_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
     /// Sound id whose volume slider is being dragged.
     volume_drag: Option<String>,
+    /// Newer GitHub release than this build, once the startup check finds one.
+    update: Option<Release>,
 }
 
 impl EchopadApp {
@@ -111,6 +115,7 @@ impl EchopadApp {
             watcher: FolderWatcher::new(Duration::from_millis(700)).ok(),
             slider_bounds: Rc::default(),
             volume_drag: None,
+            update: None,
             config,
         };
         this.reopen_player();
@@ -130,6 +135,7 @@ impl EchopadApp {
         }
         this.register_hotkeys();
         this.recompute_art();
+        this.check_for_update(cx);
 
         // Poll global hotkeys and folder changes on the UI thread (it runs the Win32 message loop).
         cx.spawn(async move |this, cx| {
@@ -160,6 +166,51 @@ impl EchopadApp {
         })
         .detach();
         this
+    }
+
+    /// Ask GitHub for the latest release, off the UI thread. Failures (offline, rate limit)
+    /// are silent: the indicator just stays hidden.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(10)))
+                        .build()
+                        .into();
+                    let json = agent
+                        .get(update::LATEST_URL)
+                        .header("User-Agent", "echopad-update-check")
+                        .header("Accept", "application/vnd.github+json")
+                        .call()
+                        .ok()?
+                        .body_mut()
+                        .read_to_string()
+                        .ok()?;
+                    update::available(&json, env!("CARGO_PKG_VERSION"))
+                })
+                .await;
+            if let Some(release) = found {
+                let _ = this.update(cx, |this, cx| {
+                    this.update = Some(release);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Start downloading the newer release in the default browser.
+    fn download_update(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.update else { return };
+        // explorer hands an https URL to the default browser, which starts the download.
+        self.status = match std::process::Command::new("explorer").arg(&r.url).spawn() {
+            Ok(_) => format!("Downloading {} in your browser", r.tag),
+            Err(e) => format!("Cannot open download for {}: {e}", r.tag),
+        }
+        .into();
+        cx.notify();
     }
 
     fn reopen_player(&mut self) {
@@ -1322,6 +1373,26 @@ impl Render for EchopadApp {
             .font_family(MONO)
             .text_xs()
             .text_color(rgb(MUTED))
+            .children(self.update.as_ref().map(|r| {
+                div()
+                    .id("update")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(rgb(GREEN))
+                    .bg(rgb(GREEN_DIM))
+                    .border_1()
+                    .border_color(rgb(GREEN))
+                    .hover(|s| s.bg(rgb(SURFACE_HI)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.download_update(cx)))
+                    .child(div().font_family(ICONS).child(ICON_DOWNLOAD))
+                    .child(format!("UPDATE {}", r.tag))
+            }))
             .child(div().flex_1().truncate().child(self.status.clone()))
             .child(format!(
                 "{} SOUNDS · {} WATCHED",
