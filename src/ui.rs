@@ -4,7 +4,9 @@ use crate::cardsize;
 use crate::keys;
 use crate::library;
 use crate::model::{Config, Sound};
+use crate::soundvol;
 use crate::textedit::TextEdit;
+use crate::update::{self, Release};
 use crate::watcher::FolderWatcher;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -14,12 +16,24 @@ use gpui::{
     QuitMode, SharedString, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
     PathBuilder, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba, size,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+/// Windows' built-in monochrome icon fonts: Fluent (Windows 11, rounder) when installed,
+/// else MDL2 (Windows 10). Both use the same code points for the glyphs below.
+const ICONS_FLUENT: &str = "Segoe Fluent Icons";
+const ICONS_MDL2: &str = "Segoe MDL2 Assets";
+const ICON_FOLDER_OPEN: &str = "\u{E838}";
+const ICON_DELETE: &str = "\u{E74D}";
+const ICON_STOP: &str = "\u{E71A}";
+const ICON_DOWNLOAD: &str = "\u{E896}";
+const ICON_VOLUME: &str = "\u{E994}";
 
 const BG: u32 = 0x0a0a0a;
 const SURFACE: u32 = 0x111111;
@@ -75,6 +89,14 @@ pub struct EchopadApp {
     /// A mouse-down just ended a rename; the click that follows must not play a sound.
     swallow_click: bool,
     watcher: Option<FolderWatcher>,
+    /// Screen bounds of each card's volume track, written while painting; read on drag.
+    slider_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    /// Sound id whose volume slider is being dragged.
+    volume_drag: Option<String>,
+    /// Newer GitHub release than this build, once the startup check finds one.
+    update: Option<Release>,
+    /// Icon font in use (see `ICONS_FLUENT`).
+    icon_font: SharedString,
 }
 
 impl EchopadApp {
@@ -96,6 +118,14 @@ impl EchopadApp {
             renaming: None,
             swallow_click: false,
             watcher: FolderWatcher::new(Duration::from_millis(700)).ok(),
+            slider_bounds: Rc::default(),
+            volume_drag: None,
+            update: None,
+            icon_font: if cx.text_system().all_font_names().iter().any(|n| n == ICONS_FLUENT) {
+                ICONS_FLUENT.into()
+            } else {
+                ICONS_MDL2.into()
+            },
             config,
         };
         this.reopen_player();
@@ -115,6 +145,7 @@ impl EchopadApp {
         }
         this.register_hotkeys();
         this.recompute_art();
+        this.check_for_update(cx);
 
         // Poll global hotkeys and folder changes on the UI thread (it runs the Win32 message loop).
         cx.spawn(async move |this, cx| {
@@ -145,6 +176,51 @@ impl EchopadApp {
         })
         .detach();
         this
+    }
+
+    /// Ask GitHub for the latest release, off the UI thread. Failures (offline, rate limit)
+    /// are silent: the indicator just stays hidden.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(10)))
+                        .build()
+                        .into();
+                    let json = agent
+                        .get(update::LATEST_URL)
+                        .header("User-Agent", "echopad-update-check")
+                        .header("Accept", "application/vnd.github+json")
+                        .call()
+                        .ok()?
+                        .body_mut()
+                        .read_to_string()
+                        .ok()?;
+                    update::available(&json, env!("CARGO_PKG_VERSION"))
+                })
+                .await;
+            if let Some(release) = found {
+                let _ = this.update(cx, |this, cx| {
+                    this.update = Some(release);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Open the newer release's GitHub page in the default browser.
+    fn open_update_page(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.update else { return };
+        // explorer hands an https URL to the default browser.
+        self.status = match std::process::Command::new("explorer").arg(&r.url).spawn() {
+            Ok(_) => format!("Opened the {} release page in your browser", r.tag),
+            Err(e) => format!("Cannot open the {} release page: {e}", r.tag),
+        }
+        .into();
+        cx.notify();
     }
 
     fn reopen_player(&mut self) {
@@ -208,13 +284,13 @@ impl EchopadApp {
 
     fn play(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(sound) = self.config.sounds.iter().find(|s| s.id == id) else { return };
-        let (path, name) = (sound.path.clone(), sound.name.clone());
+        let (path, name, sound_volume) = (sound.path.clone(), sound.name.clone(), soundvol::multiplier(sound.gain_db));
         let Some(player) = &self.player else {
             self.status = "No audio output available".into();
             cx.notify();
             return;
         };
-        match player.play(&path, self.config.volume) {
+        match player.play(&path, self.config.volume * sound_volume) {
             Ok(pb) => {
                 self.playbacks.insert(id.to_string(), pb);
                 self.status = format!("Playing {name}").into();
@@ -251,6 +327,16 @@ impl EchopadApp {
         self.status = format!("Added {n} sound(s); watching {}", dir.display()).into();
         self.save();
         cx.notify();
+    }
+
+    /// Show a watched folder in Windows Explorer.
+    fn open_folder(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(dir) = self.config.watched_folders.get(idx) else { return };
+        // Explorer's exit code is unreliable (often 1 on success), so only a spawn failure counts.
+        if let Err(e) = std::process::Command::new("explorer").arg(dir).spawn() {
+            self.status = format!("Cannot open {}: {e}", dir.display()).into();
+            cx.notify();
+        }
     }
 
     fn stop_watching(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -345,6 +431,34 @@ impl EchopadApp {
         self.reopen_player();
         self.save();
         cx.notify();
+    }
+
+    /// Set one sound's gain in dB (applied live if it is playing). Saved when the drag ends.
+    fn set_sound_volume(&mut self, id: &str, db: f32, cx: &mut Context<Self>) {
+        let Some(s) = self.config.sounds.iter_mut().find(|s| s.id == id) else { return };
+        if s.gain_db == db {
+            return;
+        }
+        s.gain_db = db;
+        self.status = format!("{}: gain {}", s.name, soundvol::label(db)).into();
+        if let Some(pb) = self.playbacks.get(id) {
+            pb.set_volume(self.config.volume * soundvol::multiplier(db));
+        }
+        cx.notify();
+    }
+
+    /// Move `id`'s slider to the pointer's x position.
+    fn drag_sound_volume(&mut self, id: &str, x: gpui::Pixels, cx: &mut Context<Self>) {
+        let Some(b) = self.slider_bounds.borrow().get(id).copied() else { return };
+        let db = soundvol::db_at(f32::from(x), f32::from(b.origin.x), f32::from(b.size.width));
+        self.set_sound_volume(id, db, cx);
+    }
+
+    fn end_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if self.volume_drag.take().is_some() {
+            self.save();
+            cx.notify();
+        }
     }
 
     fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
@@ -531,6 +645,34 @@ impl EchopadApp {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        self.button_base(id, primary, cx, f).child(label.to_uppercase())
+    }
+
+    /// Toolbar button with an icon-font glyph before its label.
+    fn icon_label_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        label: &str,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        self.button_base(id, false, cx, f)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(div().font_family(self.icon_font.clone()).child(glyph))
+            .child(label.to_uppercase())
+    }
+
+    /// Shared toolbar button styling and click handling, without content.
+    fn button_base(
+        &self,
+        id: &'static str,
+        primary: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .px_3()
@@ -546,7 +688,6 @@ impl EchopadApp {
             .border_color(rgb(if primary { GREEN } else { BORDER }))
             .hover(|s| s.bg(rgb(if primary { 0x5ce6ae } else { SURFACE_HI })))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| f(this, cx)))
-            .child(label.to_uppercase())
     }
 
     fn chip(
@@ -575,6 +716,88 @@ impl EchopadApp {
                 f(this, cx)
             }))
             .child(label)
+    }
+
+    /// "Stop all" as one split button: the left part stops every sound, the right part shows
+    /// its hotkey and starts capturing a new one (Backspace while capturing clears it).
+    fn stop_button(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let capturing = self.capturing == Some(Capture::Stop);
+        let key = self.config.stop_hotkey.as_deref().map(keys::pretty);
+        let (key_label, key_color, key_bg) = match (&key, capturing) {
+            (_, true) => ("Press keys…".to_string(), AMBER, AMBER_DIM),
+            (Some(k), false) => (k.clone(), AMBER, SURFACE),
+            (None, false) => ("+ KEY".to_string(), MUTED, SURFACE),
+        };
+        let stop = div()
+            .id("stop")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_1p5()
+            .rounded_l_lg()
+            .cursor_pointer()
+            .bg(rgb(SURFACE))
+            .hover(|s| s.bg(rgb(SURFACE_HI)))
+            .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.stop_all(cx)))
+            .child(div().font_family(self.icon_font.clone()).text_xs().child(ICON_STOP))
+            .child("STOP ALL");
+        let hotkey = div()
+            .id("stop-key")
+            .px_2()
+            .py_1p5()
+            .rounded_r_lg()
+            .cursor_pointer()
+            .text_color(rgb(key_color))
+            .bg(rgb(key_bg))
+            .hover(|s| s.bg(rgb(SURFACE_HI)))
+            .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.start_capture(Capture::Stop, cx)))
+            .child(key_label);
+        div()
+            .flex()
+            .items_stretch()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if capturing { AMBER_BORDER } else { BORDER }))
+            .font_family(MONO)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT))
+            .child(stop)
+            .child(div().w(px(1.)).bg(rgb(if capturing { AMBER_BORDER } else { BORDER })))
+            .child(hotkey)
+    }
+
+    /// Small square button showing one icon-font glyph. `danger` turns it amber on hover.
+    fn icon_button(
+        &self,
+        id: SharedString,
+        glyph: &'static str,
+        danger: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex_none()
+            .size(px(26.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .font_family(self.icon_font.clone())
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .hover(move |s| s.bg(rgb(SURFACE_HI)).text_color(rgb(if danger { AMBER } else { TEXT })))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                f(this, cx)
+            }))
+            .child(glyph)
     }
 
     /// One row in a card's burger menu. Closes the menu, then runs `f`.
@@ -619,7 +842,9 @@ impl EchopadApp {
             .shadow_lg()
             .flex()
             .flex_col()
-            // Clicks inside the menu must not reach the card (which would play the sound).
+            // Clicks inside the menu must not reach the card (which would play the sound),
+            // nor the root's click-outside handler (which would close the menu).
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(self.menu_item(
                 SharedString::from(format!("m-ren-{id}")),
@@ -807,6 +1032,8 @@ impl EchopadApp {
             .border_1()
             .border_color(rgb(if menu_open { CYAN } else { BORDER }))
             .hover(|s| s.bg(rgb(SURFACE_HI)))
+            // The burger toggles the menu itself; keep the root from closing it first.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.card_menu =
@@ -838,7 +1065,8 @@ impl EchopadApp {
                 }
             }))
             .child(art)
-            .child(info);
+            .child(info)
+            .child(self.volume_slider(s, cx));
 
         if let Some(frac) = progress {
             // Progress border: a cyan stroke running clockwise from the top-center, drawn over
@@ -886,6 +1114,102 @@ impl EchopadApp {
         card.into_any_element()
     }
 
+    /// Per-sound gain slider (dB) at the bottom of a card: drag or click to set, double-click
+    /// resets to 0 dB. The fill runs from the 0 dB tick to the knob; boosts show in amber.
+    fn volume_slider(&self, s: &Sound, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = s.id.clone();
+        let db = s.gain_db;
+        let frac = soundvol::fraction(db);
+        let zero = soundvol::fraction(0.0);
+        let dragging = self.volume_drag.as_deref() == Some(s.id.as_str());
+        let boosted = db > 0.0;
+        let fill = if boosted { AMBER } else { GREEN };
+        let bounds_store = self.slider_bounds.clone();
+        let bounds_id = id.clone();
+
+        let track = div()
+            .id(SharedString::from(format!("vol-track-{id}")))
+            .relative()
+            .flex_1()
+            .h(px(16.))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    // Keep the root's click-outside handler and the card's play from firing.
+                    cx.stop_propagation();
+                    if this.renaming.is_some() {
+                        this.commit_rename();
+                    }
+                    this.card_menu = None;
+                    this.swallow_click = true;
+                    if ev.click_count >= 2 {
+                        this.set_sound_volume(&id, 0.0, cx);
+                        this.save();
+                    } else {
+                        this.volume_drag = Some(id.clone());
+                        this.drag_sound_volume(&id, ev.position.x, cx);
+                    }
+                }),
+            )
+            .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
+            // Rail, fill, 100% tick, knob.
+            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(frac.min(zero)))
+                    .top(px(6.))
+                    .h(px(4.))
+                    .w(gpui::relative((frac - zero).abs()))
+                    .rounded_full()
+                    .bg(rgb(fill)),
+            )
+            .child(div().absolute().left(gpui::relative(zero)).top(px(3.)).w(px(1.)).h(px(10.)).bg(rgb(MUTED)))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(frac))
+                    .ml(px(-6.))
+                    .top(px(2.))
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(rgb(TEXT))
+                    .border_2()
+                    .border_color(rgb(if dragging { CYAN } else { SURFACE })),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_store.borrow_mut().insert(bounds_id, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pb(px(10.))
+            .child(track)
+            .child(
+                div()
+                    .w(px(52.))
+                    .flex()
+                    .justify_end()
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(rgb(if boosted { AMBER } else if db < 0.0 { TEXT } else { MUTED }))
+                    .child(soundvol::label(db)),
+            )
+    }
+
     fn volume_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let level = (self.config.volume * 10.0).round() as usize;
         let mut row = div().flex().items_center().gap_1();
@@ -924,10 +1248,23 @@ impl EchopadApp {
         div().font_family(MONO).text_xs().text_color(rgb(MUTED)).child(text.to_string())
     }
 
-    fn popup(&self) -> gpui::Div {
+    /// Floating panel with a title row and a ✕ that runs `close`. Callers set the position.
+    fn popup(
+        &self,
+        id: &'static str,
+        title: &str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Div {
+        let header = div()
+            .flex()
+            .items_center()
+            .px_2()
+            .pb_1()
+            .child(div().flex_1().child(self.label(title)))
+            .child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
         div()
             .absolute()
-            .top(px(64.))
             .right(px(24.))
             .w(px(360.))
             .p_2()
@@ -939,6 +1276,7 @@ impl EchopadApp {
             .flex()
             .flex_col()
             .gap_1()
+            .child(header)
     }
 }
 
@@ -959,12 +1297,6 @@ impl Render for EchopadApp {
         }
         let device_label =
             short(self.config.output_device.as_deref().unwrap_or("Default output"), 26);
-        let stop_capturing = self.capturing == Some(Capture::Stop);
-        let stop_label = if stop_capturing {
-            "Press keys…".to_string()
-        } else {
-            self.config.stop_hotkey.as_deref().map(keys::pretty).unwrap_or_else(|| "Set key".into())
-        };
         let folders_label = format!("Folders ({})", self.config.watched_folders.len());
 
         let topbar = div()
@@ -977,16 +1309,29 @@ impl Render for EchopadApp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
+                // gpui has no real baseline alignment (items_baseline falls back to box
+                // bottoms) and centers text in a 1.618x line box, so centered 18px Segoe UI
+                // sits ~4px lower than 12px Consolas. Bottom-aligning the boxes leaves a 1.4px
+                // gap (from the fonts' win metrics) that the label's margin closes. The 2px
+                // bottom margin lifts the pair 1px so its cap height lines up with the
+                // centered toolbar items on the right.
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
-                    .child("Echopad"),
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .mb(px(2.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Echopad"),
+                    )
+                    .child(self.label("· SOUNDBOARD").mb(px(1.4))),
             )
-            .child(self.label("· SOUNDBOARD"))
             .child(div().flex_1())
             .child(self.label("OUTPUT"))
-            .child(self.button("device", &format!("🔊 {device_label}"), false, cx, |t, cx| {
+            .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
                 t.device_menu_open = !t.device_menu_open;
                 t.folders_menu_open = false;
                 cx.notify();
@@ -1000,27 +1345,7 @@ impl Render for EchopadApp {
                     .child(self.label(if self.player.is_some() { "READY" } else { "NO OUTPUT" })),
             );
 
-        let mut stop_group = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(self.button("stop", "Stop all", false, cx, |t, cx| t.stop_all(cx)))
-            .child(self.chip(
-                "stop-key".into(),
-                stop_label,
-                stop_capturing || self.config.stop_hotkey.is_some(),
-                cx,
-                |t, cx| t.start_capture(Capture::Stop, cx),
-            ));
-        if self.config.stop_hotkey.is_some() {
-            stop_group = stop_group.child(self.chip(
-                "stop-key-clear".into(),
-                "✕".into(),
-                false,
-                cx,
-                |t, cx| t.clear_hotkey(Capture::Stop, cx),
-            ));
-        }
+        let stop_group = self.stop_button(cx);
 
         let toolbar = div()
             .flex()
@@ -1029,17 +1354,7 @@ impl Render for EchopadApp {
             .gap_2()
             .px_6()
             .py_3()
-            .child(self.label("SOUNDS"))
-            .child(
-                div()
-                    .px_2()
-                    .rounded_full()
-                    .bg(rgb(SURFACE_HI))
-                    .font_family(MONO)
-                    .text_xs()
-                    .text_color(rgb(TEXT))
-                    .child(self.config.sounds.len().to_string()),
-            )
+            // The sound count lives in the footer; the toolbar keeps only actions, right-aligned.
             .child(div().flex_1())
             .child(self.button("add-files", "Add files", true, cx, |t, cx| t.pick_files(cx)))
             .child(self.button("add-folder", "Add folder", false, cx, |t, cx| t.pick_folder(cx)))
@@ -1085,6 +1400,26 @@ impl Render for EchopadApp {
             .font_family(MONO)
             .text_xs()
             .text_color(rgb(MUTED))
+            .children(self.update.as_ref().map(|r| {
+                div()
+                    .id("update")
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(rgb(GREEN))
+                    .bg(rgb(GREEN_DIM))
+                    .border_1()
+                    .border_color(rgb(GREEN))
+                    .hover(|s| s.bg(rgb(SURFACE_HI)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_page(cx)))
+                    .child(div().font_family(self.icon_font.clone()).child(ICON_DOWNLOAD))
+                    .child(format!("UPDATE {}", r.tag))
+            }))
             .child(div().flex_1().truncate().child(self.status.clone()))
             .child(format!(
                 "{} SOUNDS · {} WATCHED",
@@ -1095,16 +1430,35 @@ impl Render for EchopadApp {
         let mut root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            // Any click outside the rename field saves the rename (the field stops propagation).
+            // Any click outside the rename field saves the rename, and any click outside an
+            // open card menu closes it (the field, the menu and its burger stop propagation).
+            // Either way the click that follows must not play a sound.
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                    this.swallow_click = this.renaming.is_some();
-                    if this.swallow_click {
+                    let renaming = this.renaming.is_some();
+                    let menu_open = this.card_menu.take().is_some();
+                    this.swallow_click = renaming || menu_open;
+                    if renaming {
                         this.commit_rename();
+                    }
+                    if this.swallow_click {
                         cx.notify();
                     }
                 }),
+            )
+            // Slider drags continue anywhere in the window and end on release.
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let Some(id) = this.volume_drag.clone() else { return };
+                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                    this.drag_sound_volume(&id, ev.position.x, cx);
+                } else {
+                    this.end_volume_drag(cx);
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.end_volume_drag(cx)),
             )
             .relative()
             .size_full()
@@ -1118,7 +1472,11 @@ impl Render for EchopadApp {
             .child(footer);
 
         if self.device_menu_open {
-            let mut menu = self.popup();
+            let mut menu = self.popup("device-close", "OUTPUT DEVICE", cx, |t, cx| {
+                t.device_menu_open = false;
+                cx.notify();
+            })
+            .top(px(64.));
             if self.outputs.is_empty() {
                 menu = menu.child(
                     div().p_2().text_sm().text_color(rgb(MUTED)).child("No output devices found"),
@@ -1148,7 +1506,12 @@ impl Render for EchopadApp {
         }
 
         if self.folders_menu_open {
-            let mut menu = self.popup();
+            // Bottom-right, above the footer, so it never covers the toolbar buttons.
+            let mut menu = self.popup("folders-close", "WATCHED FOLDERS", cx, |t, cx| {
+                t.folders_menu_open = false;
+                cx.notify();
+            })
+            .bottom(px(48.));
             if self.config.watched_folders.is_empty() {
                 menu = menu.child(
                     div()
@@ -1174,10 +1537,17 @@ impl Render for EchopadApp {
                                 .truncate()
                                 .child(dir.display().to_string()),
                         )
-                        .child(self.chip(
-                            SharedString::from(format!("unwatch-{i}")),
-                            "Stop watching".into(),
+                        .child(self.icon_button(
+                            SharedString::from(format!("open-dir-{i}")),
+                            ICON_FOLDER_OPEN,
                             false,
+                            cx,
+                            move |this, cx| this.open_folder(i, cx),
+                        ))
+                        .child(self.icon_button(
+                            SharedString::from(format!("unwatch-{i}")),
+                            ICON_DELETE,
+                            true,
                             cx,
                             move |this, cx| this.stop_watching(i, cx),
                         )),

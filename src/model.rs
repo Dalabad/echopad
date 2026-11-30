@@ -8,6 +8,9 @@ pub struct Sound {
     pub name: String,
     pub image: Option<PathBuf>,
     pub hotkey: Option<String>,
+    /// Per-sound gain in dB set with the card slider (0 = unchanged).
+    #[serde(default)]
+    pub gain_db: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ mod tests {
                 name: "a".into(),
                 image: Some("a.png".into()),
                 hotkey: Some("ctrl+shift+KeyA".into()),
+                gain_db: -6.5,
             }],
             output_device: Some("Speakers".into()),
             volume: 0.5,
@@ -93,11 +97,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("echopad-old-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"sounds":[],"output_device":null,"volume":0.3}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"sounds":[{"id":"1","path":"a.mp3","name":"a","image":null,"hotkey":null}],"output_device":null,"volume":0.3}"#,
+        )
+        .unwrap();
         let cfg = Config::load_from(&path);
         assert!(cfg.watched_folders.is_empty());
         assert_eq!(cfg.stop_hotkey, None);
         assert_eq!(cfg.volume, 0.3);
+        assert_eq!(cfg.sounds[0].gain_db, 0.0);
         std::fs::remove_dir_all(dir).ok();
     }
 

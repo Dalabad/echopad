@@ -7,7 +7,9 @@ mod cardsize;
 mod keys;
 mod library;
 mod model;
+mod soundvol;
 mod textedit;
+mod update;
 mod watcher;
 #[cfg(windows)]
 mod ui;

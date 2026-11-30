@@ -25,6 +25,10 @@ impl Playback {
         (total > 0.).then(|| (self.sink.get_pos().as_secs_f32() / total).min(1.))
     }
 
+    pub fn set_volume(&self, v: f32) {
+        self.sink.set_volume(v);
+    }
+
     pub fn done(&self) -> bool {
         self.sink.empty()
     }
