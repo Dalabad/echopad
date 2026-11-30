@@ -20,7 +20,9 @@ Open a card's ☰ menu and pick **Set hotkey…** (or click **Set key** next to 
 First build is slow (GPUI is a git dependency, pinned to Zed tag `v0.233.10`).
 
 ## Releases
-Publishing a GitHub release triggers `.github/workflows/release.yml`: it tests and builds on Windows and attaches `echopad-<tag>-windows-x64.exe` to the release. It can also be run by hand from the Actions tab (the exe is then kept as a workflow artifact).
+Cut a release from GitHub: **Actions → Cut release → Run workflow**, enter the version (e.g. `0.2.1`). It bumps `Cargo.toml`/`Cargo.lock` on `main`, tags `vX.Y.Z`, builds the Windows exe, and publishes the release with the exe attached (only after the build succeeds). The app compares its `Cargo.toml` version to the latest release, so always release through this workflow; the build fails if the tag does not match.
+
+For a test build without releasing, run **Release build** by hand from the Actions tab; the exe is kept as a workflow artifact.
 
 ## Data
 Config: `%APPDATA%\echopad\config.json`.

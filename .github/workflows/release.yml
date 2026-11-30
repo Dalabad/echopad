@@ -1,19 +1,41 @@
 name: Release build
 
-# Builds the Windows app and attaches it to the release that triggered the run.
+# Builds the Windows app.
+# - workflow_call from cut-release.yml: builds the given tag; the caller publishes the release.
+# - workflow_dispatch: dev build, exe kept as a workflow artifact only.
 on:
-  release:
-    types: [published]
-  workflow_dispatch: # manual run: builds and keeps the exe as a workflow artifact only
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to build, e.g. v0.2.1
+        required: true
+        type: string
+  workflow_dispatch:
 
 permissions:
-  contents: write # needed to upload release assets
+  contents: read
+
+env:
+  # Empty for a dev build.
+  TAG: ${{ inputs.tag }}
 
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG || github.sha }}
+
+      # The app compares itself to the latest release using Cargo.toml's version,
+      # so a release whose tag differs from it would keep offering itself as an update.
+      - name: Check tag matches Cargo.toml version
+        if: env.TAG != ''
+        shell: pwsh
+        run: |
+          $tag = "$env:TAG".TrimStart('v')
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($tag -ne $ver) { Write-Error "Tag v$tag does not match Cargo.toml version $ver. Run the 'Cut release' workflow instead."; exit 1 }
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -30,16 +52,10 @@ jobs:
         id: package
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "release") { "${{ github.event.release.tag_name }}" } else { "dev-${{ github.sha }}".Substring(0, 11) }
+          $tag = if ($env:TAG) { $env:TAG } else { "dev-${{ github.sha }}".Substring(0, 11) }
           $name = "echopad-$tag-windows-x64.exe"
           Copy-Item target/release/echopad.exe $name
           "name=$name" >> $env:GITHUB_OUTPUT
-
-      - name: Upload to release
-        if: github.event_name == 'release'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "${{ steps.package.outputs.name }}" --clobber
 
       - name: Keep as workflow artifact
         uses: actions/upload-artifact@v4
