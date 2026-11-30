@@ -201,13 +201,13 @@ impl EchopadApp {
         .detach();
     }
 
-    /// Start downloading the newer release in the default browser.
-    fn download_update(&mut self, cx: &mut Context<Self>) {
+    /// Open the newer release's GitHub page in the default browser.
+    fn open_update_page(&mut self, cx: &mut Context<Self>) {
         let Some(r) = &self.update else { return };
-        // explorer hands an https URL to the default browser, which starts the download.
+        // explorer hands an https URL to the default browser.
         self.status = match std::process::Command::new("explorer").arg(&r.url).spawn() {
-            Ok(_) => format!("Downloading {} in your browser", r.tag),
-            Err(e) => format!("Cannot open download for {}: {e}", r.tag),
+            Ok(_) => format!("Opened the {} release page in your browser", r.tag),
+            Err(e) => format!("Cannot open the {} release page: {e}", r.tag),
         }
         .into();
         cx.notify();
@@ -1389,7 +1389,7 @@ impl Render for EchopadApp {
                     .border_1()
                     .border_color(rgb(GREEN))
                     .hover(|s| s.bg(rgb(SURFACE_HI)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.download_update(cx)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_page(cx)))
                     .child(div().font_family(ICONS).child(ICON_DOWNLOAD))
                     .child(format!("UPDATE {}", r.tag))
             }))

@@ -8,7 +8,7 @@ pub const LATEST_URL: &str = "https://api.github.com/repos/Dalabad/echopad/relea
 pub struct Release {
     /// Tag as published, e.g. "v0.2.0".
     pub tag: String,
-    /// Direct download of the Windows exe, or the release page when it has no exe.
+    /// The release's page on GitHub.
     pub url: String,
 }
 
@@ -27,20 +27,11 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     matches!((parse_version(tag), parse_version(current)), (Some(t), Some(c)) if t > c)
 }
 
-/// Read the GitHub "latest release" JSON. Prefers the Windows exe the release workflow uploads.
+/// Read the GitHub "latest release" JSON: its tag and release page.
 pub fn parse_release(json: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = v["tag_name"].as_str()?.to_string();
-    let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let asset_url = |suffix: &str| {
-        assets.iter().find_map(|a| {
-            let name = a["name"].as_str()?;
-            name.ends_with(suffix).then(|| a["browser_download_url"].as_str().map(String::from)).flatten()
-        })
-    };
-    let url = asset_url("-windows-x64.exe")
-        .or_else(|| asset_url(".exe"))
-        .or_else(|| v["html_url"].as_str().map(String::from))?;
+    let url = v["html_url"].as_str()?.to_string();
     Some(Release { tag, url })
 }
 
@@ -80,16 +71,15 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_windows_exe() {
+    fn links_to_the_release_page_not_the_exe() {
         let r = parse_release(JSON).unwrap();
         assert_eq!(r.tag, "v0.2.0");
-        assert_eq!(r.url, "https://example.test/echopad.exe");
+        assert_eq!(r.url, "https://github.com/Dalabad/echopad/releases/tag/v0.2.0");
     }
 
     #[test]
-    fn falls_back_to_release_page_without_exe() {
-        let json = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/x/y/releases/tag/v0.2.0","assets":[]}"#;
-        assert_eq!(parse_release(json).unwrap().url, "https://github.com/x/y/releases/tag/v0.2.0");
+    fn release_without_page_is_ignored() {
+        assert_eq!(parse_release(r#"{"tag_name":"v0.2.0"}"#), None);
     }
 
     #[test]
