@@ -1283,21 +1283,24 @@ impl EchopadApp {
         div().font_family(MONO).text_xs().text_color(rgb(MUTED)).child(text.to_string())
     }
 
-    /// Floating panel with a title row and a ✕ that runs `close`. Callers set the position.
+    /// Floating panel with a title row and, when `close` is set, a ✕ that runs it.
+    /// Callers set the position.
     fn popup(
         &self,
         id: &'static str,
         title: &str,
         cx: &mut Context<Self>,
-        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        close: Option<fn(&mut Self, &mut Context<Self>)>,
     ) -> gpui::Div {
-        let header = div()
+        let mut header = div()
             .flex()
             .items_center()
             .px_2()
             .pb_1()
-            .child(div().flex_1().child(self.label(title)))
-            .child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
+            .child(div().flex_1().child(self.label(title)));
+        if let Some(close) = close {
+            header = header.child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
+        }
         div()
             .absolute()
             .right(px(24.))
@@ -1346,7 +1349,7 @@ impl Render for EchopadApp {
             window.request_animation_frame();
         }
         let device_label =
-            short(self.config.output_device.as_deref().unwrap_or("Default output"), 26);
+            short(self.config.output_device.as_deref().unwrap_or("Default output"), 39);
         let folders_label = format!("Folders ({})", self.config.watched_folders.len());
 
         let topbar = div()
@@ -1381,11 +1384,17 @@ impl Render for EchopadApp {
             )
             .child(div().flex_1())
             .child(self.label("OUTPUT"))
-            .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
-                t.device_menu_open = !t.device_menu_open;
-                t.folders_menu_open = false;
-                cx.notify();
-            }))
+            .child(
+                // Stops the mouse-down so the root's "click outside closes it" doesn't fire
+                // first and turn this toggle into close-then-reopen.
+                div()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
+                        t.device_menu_open = !t.device_menu_open;
+                        t.folders_menu_open = false;
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -1481,13 +1490,14 @@ impl Render for EchopadApp {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             // Any click outside the rename field saves the rename, and any click outside an
-            // open card menu closes it (the field, the menu and its burger stop propagation).
+            // open card menu or the output-device menu closes it (the field, the menu and its burger stop propagation).
             // Either way the click that follows must not play a sound.
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                     let renaming = this.renaming.is_some();
-                    let menu_open = this.card_menu.take().is_some();
+                    let menu_open = this.card_menu.take().is_some()
+                        | std::mem::take(&mut this.device_menu_open);
                     this.swallow_click = renaming || menu_open;
                     if renaming {
                         this.commit_rename();
@@ -1522,11 +1532,11 @@ impl Render for EchopadApp {
             .child(footer);
 
         if self.device_menu_open {
-            let mut menu = self.popup("device-close", "OUTPUT DEVICE", cx, |t, cx| {
-                t.device_menu_open = false;
-                cx.notify();
-            })
-            .top(px(64.));
+            // No ✕: a click anywhere outside closes it (root mouse-down handler).
+            let mut menu = self
+                .popup("device-close", "OUTPUT DEVICE", cx, None)
+                .top(px(64.))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
             if self.outputs.is_empty() {
                 menu = menu.child(
                     div().p_2().text_sm().text_color(rgb(MUTED)).child("No output devices found"),
@@ -1557,10 +1567,16 @@ impl Render for EchopadApp {
 
         if self.folders_menu_open {
             // Bottom-right, above the footer, so it never covers the toolbar buttons.
-            let mut menu = self.popup("folders-close", "WATCHED FOLDERS", cx, |t, cx| {
-                t.folders_menu_open = false;
-                cx.notify();
-            })
+            let mut menu = self
+                .popup(
+                    "folders-close",
+                    "WATCHED FOLDERS",
+                    cx,
+                    Some(|t, cx| {
+                        t.folders_menu_open = false;
+                        cx.notify();
+                    }),
+                )
             .bottom(px(48.));
             if self.config.watched_folders.is_empty() {
                 menu = menu.child(
@@ -1610,7 +1626,8 @@ impl Render for EchopadApp {
 }
 
 fn open_main_window(cx: &mut App, entity: &Entity<EchopadApp>) {
-    let bounds = Bounds::centered(None, size(px(1000.), px(680.)), cx);
+    let width = cardsize::window_width(entity.read(cx).art.0);
+    let bounds = Bounds::centered(None, size(px(width), px(680.)), cx);
     let entity = entity.clone();
     let _ = cx.open_window(
         WindowOptions {
