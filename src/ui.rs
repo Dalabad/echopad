@@ -1354,17 +1354,7 @@ impl Render for EchopadApp {
             .gap_2()
             .px_6()
             .py_3()
-            .child(self.label("SOUNDS"))
-            .child(
-                div()
-                    .px_2()
-                    .rounded_full()
-                    .bg(rgb(SURFACE_HI))
-                    .font_family(MONO)
-                    .text_xs()
-                    .text_color(rgb(TEXT))
-                    .child(self.config.sounds.len().to_string()),
-            )
+            // The sound count lives in the footer; the toolbar keeps only actions, right-aligned.
             .child(div().flex_1())
             .child(self.button("add-files", "Add files", true, cx, |t, cx| t.pick_files(cx)))
             .child(self.button("add-folder", "Add folder", false, cx, |t, cx| t.pick_folder(cx)))
