@@ -839,7 +839,7 @@ impl EchopadApp {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
-            .shadow_lg()
+            .shadow(lift_shadow())
             .flex()
             .flex_col()
             // Clicks inside the menu must not reach the card (which would play the sound),
@@ -1154,7 +1154,7 @@ impl EchopadApp {
             )
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             // Rail, fill, 100% tick, knob.
-            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)))
+            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)).shadow(recess_shadow()))
             .child(
                 div()
                     .absolute()
@@ -1272,12 +1272,27 @@ impl EchopadApp {
             .bg(rgb(SURFACE))
             .border_1()
             .border_color(rgb(BORDER))
-            .shadow_lg()
+            .shadow(lift_shadow())
             .flex()
             .flex_col()
             .gap_1()
             .child(header)
     }
+}
+
+/// Drop shadow for floating menus/popups: near-black on the #0a0a0a grid is only visible when
+/// fairly opaque, so a tight contact shadow plus a wide soft one.
+fn lift_shadow() -> Vec<gpui::BoxShadow> {
+    let black = |a: f32| gpui::hsla(0., 0., 0., a);
+    vec![
+        gpui::BoxShadow::new(px(0.), px(2.), black(0.5)).blur_radius(px(4.)),
+        gpui::BoxShadow::new(px(0.), px(10.), black(0.6)).blur_radius(px(24.)).spread_radius(px(-2.)),
+    ]
+}
+
+/// Subtle inset shadow so tracks read as recessed into the card.
+fn recess_shadow() -> Vec<gpui::BoxShadow> {
+    vec![gpui::BoxShadow::new(px(0.), px(1.), gpui::hsla(0., 0., 0., 0.7)).blur_radius(px(2.)).inset()]
 }
 
 fn short(s: &str, max: usize) -> String {
