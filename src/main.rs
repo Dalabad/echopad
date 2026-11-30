@@ -6,6 +6,7 @@ mod border;
 mod cardsize;
 mod keys;
 mod library;
+mod loudness;
 mod model;
 mod textedit;
 mod watcher;

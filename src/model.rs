@@ -8,6 +8,9 @@ pub struct Sound {
     pub name: String,
     pub image: Option<PathBuf>,
     pub hotkey: Option<String>,
+    /// Cached loudness gain (see `loudness::gain_for`); None until analyzed.
+    #[serde(default)]
+    pub gain: Option<f32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,11 +23,14 @@ pub struct Config {
     /// Global hotkey for "Stop all" (same format as `Sound::hotkey`).
     #[serde(default)]
     pub stop_hotkey: Option<String>,
+    /// Play every sound at an even loudness using each sound's cached gain.
+    #[serde(default)]
+    pub normalize: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { sounds: vec![], output_device: None, volume: 0.8, watched_folders: vec![], stop_hotkey: None }
+        Self { sounds: vec![], output_device: None, volume: 0.8, watched_folders: vec![], stop_hotkey: None, normalize: false }
     }
 }
 
@@ -73,11 +79,13 @@ mod tests {
                 name: "a".into(),
                 image: Some("a.png".into()),
                 hotkey: Some("ctrl+shift+KeyA".into()),
+                gain: Some(0.5),
             }],
             output_device: Some("Speakers".into()),
             volume: 0.5,
             watched_folders: vec!["music".into()],
             stop_hotkey: Some("ctrl+alt+S".into()),
+            normalize: true,
         };
         cfg.save_to(&path).unwrap();
         let back = Config::load_from(&path);
@@ -85,6 +93,7 @@ mod tests {
         assert_eq!(back.output_device, cfg.output_device);
         assert_eq!(back.stop_hotkey, cfg.stop_hotkey);
         assert_eq!(back.watched_folders, cfg.watched_folders);
+        assert!(back.normalize);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -98,6 +107,7 @@ mod tests {
         assert!(cfg.watched_folders.is_empty());
         assert_eq!(cfg.stop_hotkey, None);
         assert_eq!(cfg.volume, 0.3);
+        assert!(!cfg.normalize);
         std::fs::remove_dir_all(dir).ok();
     }
 
