@@ -28,6 +28,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 const ICONS: &str = "Segoe MDL2 Assets";
 const ICON_FOLDER_OPEN: &str = "\u{E838}";
 const ICON_DELETE: &str = "\u{E74D}";
+const ICON_STOP: &str = "\u{E71A}";
 
 const BG: u32 = 0x0a0a0a;
 const SURFACE: u32 = 0x111111;
@@ -629,6 +630,56 @@ impl EchopadApp {
             .child(label)
     }
 
+    /// "Stop all" as one split button: the left part stops every sound, the right part shows
+    /// its hotkey and starts capturing a new one (Backspace while capturing clears it).
+    fn stop_button(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let capturing = self.capturing == Some(Capture::Stop);
+        let key = self.config.stop_hotkey.as_deref().map(keys::pretty);
+        let (key_label, key_color, key_bg) = match (&key, capturing) {
+            (_, true) => ("Press keys…".to_string(), AMBER, AMBER_DIM),
+            (Some(k), false) => (k.clone(), AMBER, SURFACE),
+            (None, false) => ("+ KEY".to_string(), MUTED, SURFACE),
+        };
+        let stop = div()
+            .id("stop")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_3()
+            .py_1p5()
+            .rounded_l_lg()
+            .cursor_pointer()
+            .bg(rgb(SURFACE))
+            .hover(|s| s.bg(rgb(SURFACE_HI)))
+            .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.stop_all(cx)))
+            .child(div().font_family(ICONS).text_xs().child(ICON_STOP))
+            .child("STOP ALL");
+        let hotkey = div()
+            .id("stop-key")
+            .px_2()
+            .py_1p5()
+            .rounded_r_lg()
+            .cursor_pointer()
+            .text_color(rgb(key_color))
+            .bg(rgb(key_bg))
+            .hover(|s| s.bg(rgb(SURFACE_HI)))
+            .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.start_capture(Capture::Stop, cx)))
+            .child(key_label);
+        div()
+            .flex()
+            .items_stretch()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if capturing { AMBER_BORDER } else { BORDER }))
+            .font_family(MONO)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(TEXT))
+            .child(stop)
+            .child(div().w(px(1.)).bg(rgb(if capturing { AMBER_BORDER } else { BORDER })))
+            .child(hotkey)
+    }
+
     /// Small square button showing one icon-font glyph. `danger` turns it amber on hover.
     fn icon_button(
         &self,
@@ -1158,12 +1209,6 @@ impl Render for EchopadApp {
         }
         let device_label =
             short(self.config.output_device.as_deref().unwrap_or("Default output"), 26);
-        let stop_capturing = self.capturing == Some(Capture::Stop);
-        let stop_label = if stop_capturing {
-            "Press keys…".to_string()
-        } else {
-            self.config.stop_hotkey.as_deref().map(keys::pretty).unwrap_or_else(|| "Set key".into())
-        };
         let folders_label = format!("Folders ({})", self.config.watched_folders.len());
 
         let topbar = div()
@@ -1199,27 +1244,7 @@ impl Render for EchopadApp {
                     .child(self.label(if self.player.is_some() { "READY" } else { "NO OUTPUT" })),
             );
 
-        let mut stop_group = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(self.button("stop", "Stop all", false, cx, |t, cx| t.stop_all(cx)))
-            .child(self.chip(
-                "stop-key".into(),
-                stop_label,
-                stop_capturing || self.config.stop_hotkey.is_some(),
-                cx,
-                |t, cx| t.start_capture(Capture::Stop, cx),
-            ));
-        if self.config.stop_hotkey.is_some() {
-            stop_group = stop_group.child(self.chip(
-                "stop-key-clear".into(),
-                "✕".into(),
-                false,
-                cx,
-                |t, cx| t.clear_hotkey(Capture::Stop, cx),
-            ));
-        }
+        let stop_group = self.stop_button(cx);
 
         let toolbar = div()
             .flex()
