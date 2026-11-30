@@ -25,12 +25,15 @@ use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-/// Windows' built-in monochrome icon font (Windows 10 and 11).
-const ICONS: &str = "Segoe MDL2 Assets";
+/// Windows' built-in monochrome icon fonts: Fluent (Windows 11, rounder) when installed,
+/// else MDL2 (Windows 10). Both use the same code points for the glyphs below.
+const ICONS_FLUENT: &str = "Segoe Fluent Icons";
+const ICONS_MDL2: &str = "Segoe MDL2 Assets";
 const ICON_FOLDER_OPEN: &str = "\u{E838}";
 const ICON_DELETE: &str = "\u{E74D}";
 const ICON_STOP: &str = "\u{E71A}";
 const ICON_DOWNLOAD: &str = "\u{E896}";
+const ICON_VOLUME: &str = "\u{E994}";
 
 const BG: u32 = 0x0a0a0a;
 const SURFACE: u32 = 0x111111;
@@ -92,6 +95,8 @@ pub struct EchopadApp {
     volume_drag: Option<String>,
     /// Newer GitHub release than this build, once the startup check finds one.
     update: Option<Release>,
+    /// Icon font in use (see `ICONS_FLUENT`).
+    icon_font: SharedString,
 }
 
 impl EchopadApp {
@@ -116,6 +121,11 @@ impl EchopadApp {
             slider_bounds: Rc::default(),
             volume_drag: None,
             update: None,
+            icon_font: if cx.text_system().all_font_names().iter().any(|n| n == ICONS_FLUENT) {
+                ICONS_FLUENT.into()
+            } else {
+                ICONS_MDL2.into()
+            },
             config,
         };
         this.reopen_player();
@@ -635,6 +645,34 @@ impl EchopadApp {
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
+        self.button_base(id, primary, cx, f).child(label.to_uppercase())
+    }
+
+    /// Toolbar button with an icon-font glyph before its label.
+    fn icon_label_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        label: &str,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        self.button_base(id, false, cx, f)
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(div().font_family(self.icon_font.clone()).child(glyph))
+            .child(label.to_uppercase())
+    }
+
+    /// Shared toolbar button styling and click handling, without content.
+    fn button_base(
+        &self,
+        id: &'static str,
+        primary: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .px_3()
@@ -650,7 +688,6 @@ impl EchopadApp {
             .border_color(rgb(if primary { GREEN } else { BORDER }))
             .hover(|s| s.bg(rgb(if primary { 0x5ce6ae } else { SURFACE_HI })))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| f(this, cx)))
-            .child(label.to_uppercase())
     }
 
     fn chip(
@@ -703,7 +740,7 @@ impl EchopadApp {
             .bg(rgb(SURFACE))
             .hover(|s| s.bg(rgb(SURFACE_HI)))
             .on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.stop_all(cx)))
-            .child(div().font_family(ICONS).text_xs().child(ICON_STOP))
+            .child(div().font_family(self.icon_font.clone()).text_xs().child(ICON_STOP))
             .child("STOP ALL");
         let hotkey = div()
             .id("stop-key")
@@ -749,7 +786,7 @@ impl EchopadApp {
             .justify_center()
             .rounded_md()
             .cursor_pointer()
-            .font_family(ICONS)
+            .font_family(self.icon_font.clone())
             .text_sm()
             .text_color(rgb(MUTED))
             .bg(rgb(BG))
@@ -1294,7 +1331,7 @@ impl Render for EchopadApp {
             )
             .child(div().flex_1())
             .child(self.label("OUTPUT"))
-            .child(self.button("device", &format!("🔊 {device_label}"), false, cx, |t, cx| {
+            .child(self.icon_label_button("device", ICON_VOLUME, &device_label, cx, |t, cx| {
                 t.device_menu_open = !t.device_menu_open;
                 t.folders_menu_open = false;
                 cx.notify();
@@ -1390,7 +1427,7 @@ impl Render for EchopadApp {
                     .border_color(rgb(GREEN))
                     .hover(|s| s.bg(rgb(SURFACE_HI)))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_update_page(cx)))
-                    .child(div().font_family(ICONS).child(ICON_DOWNLOAD))
+                    .child(div().font_family(self.icon_font.clone()).child(ICON_DOWNLOAD))
                     .child(format!("UPDATE {}", r.tag))
             }))
             .child(div().flex_1().truncate().child(self.status.clone()))
