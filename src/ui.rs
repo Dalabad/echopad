@@ -656,7 +656,9 @@ impl EchopadApp {
             .shadow_lg()
             .flex()
             .flex_col()
-            // Clicks inside the menu must not reach the card (which would play the sound).
+            // Clicks inside the menu must not reach the card (which would play the sound),
+            // nor the root's click-outside handler (which would close the menu).
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(self.menu_item(
                 SharedString::from(format!("m-ren-{id}")),
@@ -844,6 +846,8 @@ impl EchopadApp {
             .border_1()
             .border_color(rgb(if menu_open { CYAN } else { BORDER }))
             .hover(|s| s.bg(rgb(SURFACE_HI)))
+            // The burger toggles the menu itself; keep the root from closing it first.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.card_menu =
@@ -951,6 +955,7 @@ impl EchopadApp {
                     if this.renaming.is_some() {
                         this.commit_rename();
                     }
+                    this.card_menu = None;
                     this.swallow_click = true;
                     if ev.click_count >= 2 {
                         this.set_sound_volume(&id, 0.0, cx);
@@ -1242,13 +1247,19 @@ impl Render for EchopadApp {
         let mut root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
-            // Any click outside the rename field saves the rename (the field stops propagation).
+            // Any click outside the rename field saves the rename, and any click outside an
+            // open card menu closes it (the field, the menu and its burger stop propagation).
+            // Either way the click that follows must not play a sound.
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                    this.swallow_click = this.renaming.is_some();
-                    if this.swallow_click {
+                    let renaming = this.renaming.is_some();
+                    let menu_open = this.card_menu.take().is_some();
+                    this.swallow_click = renaming || menu_open;
+                    if renaming {
                         this.commit_rename();
+                    }
+                    if this.swallow_click {
                         cx.notify();
                     }
                 }),
