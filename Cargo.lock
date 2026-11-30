@@ -1189,7 +1189,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "echopad"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "dirs 7.0.0",
