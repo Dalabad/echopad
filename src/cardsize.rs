@@ -30,9 +30,32 @@ pub fn art_size(dims: impl IntoIterator<Item = (u32, u32)>) -> (f32, f32) {
     ((w * scale).round().max(MIN_ART.0), (h * scale).round().max(MIN_ART.1))
 }
 
+/// Cards per row the main window opens wide enough for.
+pub const COLUMNS: f32 = 5.;
+/// Grid gap (`gap_4`) and the grid's padding on each side (`p_6`), in px.
+const GRID_GAP: f32 = 16.;
+const GRID_PAD: f32 = 24.;
+/// Slack for rounding and the window frame, so the last card never wraps.
+const SLACK: f32 = 16.;
+/// Never open narrower than this, so the toolbar fits on one line.
+const MIN_WINDOW_W: f32 = 1000.;
+
+/// Window width that fits `COLUMNS` cards of art width `art_w` on one row.
+pub fn window_width(art_w: f32) -> f32 {
+    (COLUMNS * art_w + (COLUMNS - 1.) * GRID_GAP + 2. * GRID_PAD + SLACK).max(MIN_WINDOW_W)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_fits_five_columns() {
+        // 5*184 + 4*16 + 2*24 + 16 = 1048
+        assert_eq!(window_width(DEFAULT_ART.0), 1048.);
+        assert_eq!(window_width(320.), 1728.);
+        assert_eq!(window_width(MIN_ART.0), 1000.); // toolbar floor
+    }
 
     #[test]
     fn no_images_gives_default() {
