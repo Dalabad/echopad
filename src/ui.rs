@@ -1221,13 +1221,26 @@ impl Render for EchopadApp {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(
+                // gpui has no real baseline alignment (items_baseline falls back to box
+                // bottoms) and centers text in a 1.618x line box, so centered 18px Segoe UI
+                // sits ~4px lower than 12px Consolas. Bottom-aligning the boxes leaves a 1.4px
+                // gap (from the fonts' win metrics) that the label's margin closes. The 2px
+                // bottom margin lifts the pair 1px so its cap height lines up with the
+                // centered toolbar items on the right.
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT))
-                    .child("Echopad"),
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .mb(px(2.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child("Echopad"),
+                    )
+                    .child(self.label("· SOUNDBOARD").mb(px(1.4))),
             )
-            .child(self.label("· SOUNDBOARD"))
             .child(div().flex_1())
             .child(self.label("OUTPUT"))
             .child(self.button("device", &format!("🔊 {device_label}"), false, cx, |t, cx| {
