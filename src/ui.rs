@@ -4,6 +4,7 @@ use crate::cardsize;
 use crate::keys;
 use crate::library;
 use crate::model::{Config, Sound};
+use crate::soundvol;
 use crate::textedit::TextEdit;
 use crate::watcher::FolderWatcher;
 use global_hotkey::hotkey::HotKey;
@@ -14,7 +15,9 @@ use gpui::{
     QuitMode, SharedString, StyledImage, TitlebarOptions, Window, WindowBounds, WindowOptions,
     PathBuilder, canvas, deferred, div, img, point, prelude::*, px, rgb, rgba, size,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -75,6 +78,10 @@ pub struct EchopadApp {
     /// A mouse-down just ended a rename; the click that follows must not play a sound.
     swallow_click: bool,
     watcher: Option<FolderWatcher>,
+    /// Screen bounds of each card's volume track, written while painting; read on drag.
+    slider_bounds: Rc<RefCell<HashMap<String, Bounds<gpui::Pixels>>>>,
+    /// Sound id whose volume slider is being dragged.
+    volume_drag: Option<String>,
 }
 
 impl EchopadApp {
@@ -96,6 +103,8 @@ impl EchopadApp {
             renaming: None,
             swallow_click: false,
             watcher: FolderWatcher::new(Duration::from_millis(700)).ok(),
+            slider_bounds: Rc::default(),
+            volume_drag: None,
             config,
         };
         this.reopen_player();
@@ -208,13 +217,13 @@ impl EchopadApp {
 
     fn play(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(sound) = self.config.sounds.iter().find(|s| s.id == id) else { return };
-        let (path, name) = (sound.path.clone(), sound.name.clone());
+        let (path, name, sound_volume) = (sound.path.clone(), sound.name.clone(), soundvol::multiplier(sound.gain_db));
         let Some(player) = &self.player else {
             self.status = "No audio output available".into();
             cx.notify();
             return;
         };
-        match player.play(&path, self.config.volume) {
+        match player.play(&path, self.config.volume * sound_volume) {
             Ok(pb) => {
                 self.playbacks.insert(id.to_string(), pb);
                 self.status = format!("Playing {name}").into();
@@ -345,6 +354,34 @@ impl EchopadApp {
         self.reopen_player();
         self.save();
         cx.notify();
+    }
+
+    /// Set one sound's gain in dB (applied live if it is playing). Saved when the drag ends.
+    fn set_sound_volume(&mut self, id: &str, db: f32, cx: &mut Context<Self>) {
+        let Some(s) = self.config.sounds.iter_mut().find(|s| s.id == id) else { return };
+        if s.gain_db == db {
+            return;
+        }
+        s.gain_db = db;
+        self.status = format!("{}: gain {}", s.name, soundvol::label(db)).into();
+        if let Some(pb) = self.playbacks.get(id) {
+            pb.set_volume(self.config.volume * soundvol::multiplier(db));
+        }
+        cx.notify();
+    }
+
+    /// Move `id`'s slider to the pointer's x position.
+    fn drag_sound_volume(&mut self, id: &str, x: gpui::Pixels, cx: &mut Context<Self>) {
+        let Some(b) = self.slider_bounds.borrow().get(id).copied() else { return };
+        let db = soundvol::db_at(f32::from(x), f32::from(b.origin.x), f32::from(b.size.width));
+        self.set_sound_volume(id, db, cx);
+    }
+
+    fn end_volume_drag(&mut self, cx: &mut Context<Self>) {
+        if self.volume_drag.take().is_some() {
+            self.save();
+            cx.notify();
+        }
     }
 
     fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
@@ -838,7 +875,8 @@ impl EchopadApp {
                 }
             }))
             .child(art)
-            .child(info);
+            .child(info)
+            .child(self.volume_slider(s, cx));
 
         if let Some(frac) = progress {
             // Progress border: a cyan stroke running clockwise from the top-center, drawn over
@@ -884,6 +922,101 @@ impl EchopadApp {
             );
         }
         card.into_any_element()
+    }
+
+    /// Per-sound gain slider (dB) at the bottom of a card: drag or click to set, double-click
+    /// resets to 0 dB. The fill runs from the 0 dB tick to the knob; boosts show in amber.
+    fn volume_slider(&self, s: &Sound, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = s.id.clone();
+        let db = s.gain_db;
+        let frac = soundvol::fraction(db);
+        let zero = soundvol::fraction(0.0);
+        let dragging = self.volume_drag.as_deref() == Some(s.id.as_str());
+        let boosted = db > 0.0;
+        let fill = if boosted { AMBER } else { GREEN };
+        let bounds_store = self.slider_bounds.clone();
+        let bounds_id = id.clone();
+
+        let track = div()
+            .id(SharedString::from(format!("vol-track-{id}")))
+            .relative()
+            .flex_1()
+            .h(px(16.))
+            .cursor_pointer()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    // Keep the root's click-outside handler and the card's play from firing.
+                    cx.stop_propagation();
+                    if this.renaming.is_some() {
+                        this.commit_rename();
+                    }
+                    this.swallow_click = true;
+                    if ev.click_count >= 2 {
+                        this.set_sound_volume(&id, 0.0, cx);
+                        this.save();
+                    } else {
+                        this.volume_drag = Some(id.clone());
+                        this.drag_sound_volume(&id, ev.position.x, cx);
+                    }
+                }),
+            )
+            .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
+            // Rail, fill, 100% tick, knob.
+            .child(div().absolute().left_0().right_0().top(px(6.)).h(px(4.)).rounded_full().bg(rgb(0x1f1f1f)))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(frac.min(zero)))
+                    .top(px(6.))
+                    .h(px(4.))
+                    .w(gpui::relative((frac - zero).abs()))
+                    .rounded_full()
+                    .bg(rgb(fill)),
+            )
+            .child(div().absolute().left(gpui::relative(zero)).top(px(3.)).w(px(1.)).h(px(10.)).bg(rgb(MUTED)))
+            .child(
+                div()
+                    .absolute()
+                    .left(gpui::relative(frac))
+                    .ml(px(-6.))
+                    .top(px(2.))
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(rgb(TEXT))
+                    .border_2()
+                    .border_color(rgb(if dragging { CYAN } else { SURFACE })),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_store.borrow_mut().insert(bounds_id, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .pb(px(10.))
+            .child(track)
+            .child(
+                div()
+                    .w(px(52.))
+                    .flex()
+                    .justify_end()
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(rgb(if boosted { AMBER } else if db < 0.0 { TEXT } else { MUTED }))
+                    .child(soundvol::label(db)),
+            )
     }
 
     fn volume_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1119,6 +1252,19 @@ impl Render for EchopadApp {
                         cx.notify();
                     }
                 }),
+            )
+            // Slider drags continue anywhere in the window and end on release.
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                let Some(id) = this.volume_drag.clone() else { return };
+                if ev.pressed_button == Some(gpui::MouseButton::Left) {
+                    this.drag_sound_volume(&id, ev.position.x, cx);
+                } else {
+                    this.end_volume_drag(cx);
+                }
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| this.end_volume_drag(cx)),
             )
             .relative()
             .size_full()
