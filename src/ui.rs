@@ -924,10 +924,23 @@ impl EchopadApp {
         div().font_family(MONO).text_xs().text_color(rgb(MUTED)).child(text.to_string())
     }
 
-    fn popup(&self) -> gpui::Div {
+    /// Floating panel with a title row and a ✕ that runs `close`. Callers set the position.
+    fn popup(
+        &self,
+        id: &'static str,
+        title: &str,
+        cx: &mut Context<Self>,
+        close: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> gpui::Div {
+        let header = div()
+            .flex()
+            .items_center()
+            .px_2()
+            .pb_1()
+            .child(div().flex_1().child(self.label(title)))
+            .child(self.chip(SharedString::from(id), "✕".into(), false, cx, close));
         div()
             .absolute()
-            .top(px(64.))
             .right(px(24.))
             .w(px(360.))
             .p_2()
@@ -939,6 +952,7 @@ impl EchopadApp {
             .flex()
             .flex_col()
             .gap_1()
+            .child(header)
     }
 }
 
@@ -1118,7 +1132,11 @@ impl Render for EchopadApp {
             .child(footer);
 
         if self.device_menu_open {
-            let mut menu = self.popup();
+            let mut menu = self.popup("device-close", "OUTPUT DEVICE", cx, |t, cx| {
+                t.device_menu_open = false;
+                cx.notify();
+            })
+            .top(px(64.));
             if self.outputs.is_empty() {
                 menu = menu.child(
                     div().p_2().text_sm().text_color(rgb(MUTED)).child("No output devices found"),
@@ -1148,7 +1166,12 @@ impl Render for EchopadApp {
         }
 
         if self.folders_menu_open {
-            let mut menu = self.popup();
+            // Bottom-right, above the footer, so it never covers the toolbar buttons.
+            let mut menu = self.popup("folders-close", "WATCHED FOLDERS", cx, |t, cx| {
+                t.folders_menu_open = false;
+                cx.notify();
+            })
+            .bottom(px(48.));
             if self.config.watched_folders.is_empty() {
                 menu = menu.child(
                     div()
