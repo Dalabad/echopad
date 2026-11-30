@@ -16,7 +16,7 @@ pub fn make_sound(path: PathBuf) -> Sound {
         .and_then(|s| s.to_str())
         .unwrap_or("sound")
         .to_string();
-    Sound { id: uuid::Uuid::new_v4().to_string(), path, name, image: None, hotkey: None, gain: None }
+    Sound { id: uuid::Uuid::new_v4().to_string(), path, name, image: None, hotkey: None }
 }
 
 /// Recursively collect audio files under `dir`, sorted by path.

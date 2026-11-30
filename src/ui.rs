@@ -75,8 +75,6 @@ pub struct EchopadApp {
     /// A mouse-down just ended a rename; the click that follows must not play a sound.
     swallow_click: bool,
     watcher: Option<FolderWatcher>,
-    /// A background loudness analysis is running.
-    analyzing: bool,
 }
 
 impl EchopadApp {
@@ -98,7 +96,6 @@ impl EchopadApp {
             renaming: None,
             swallow_click: false,
             watcher: FolderWatcher::new(Duration::from_millis(700)).ok(),
-            analyzing: false,
             config,
         };
         this.reopen_player();
@@ -118,7 +115,6 @@ impl EchopadApp {
         }
         this.register_hotkeys();
         this.recompute_art();
-        this.analyze_missing(cx);
 
         // Poll global hotkeys and folder changes on the UI thread (it runs the Win32 message loop).
         cx.spawn(async move |this, cx| {
@@ -213,14 +209,12 @@ impl EchopadApp {
     fn play(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(sound) = self.config.sounds.iter().find(|s| s.id == id) else { return };
         let (path, name) = (sound.path.clone(), sound.name.clone());
-        // Not analyzed yet (analysis still running): play unchanged rather than wait.
-        let gain = if self.config.normalize { sound.gain.unwrap_or(1.0) } else { 1.0 };
         let Some(player) = &self.player else {
             self.status = "No audio output available".into();
             cx.notify();
             return;
         };
-        match player.play(&path, self.config.volume, gain) {
+        match player.play(&path, self.config.volume) {
             Ok(pb) => {
                 self.playbacks.insert(id.to_string(), pb);
                 self.status = format!("Playing {name}").into();
@@ -228,63 +222,6 @@ impl EchopadApp {
             Err(e) => self.status = format!("Cannot play {name}: {e}").into(),
         }
         cx.notify();
-    }
-
-    fn toggle_normalize(&mut self, cx: &mut Context<Self>) {
-        self.config.normalize = !self.config.normalize;
-        self.status = if self.config.normalize {
-            "Even volume on: every sound plays at a similar loudness"
-        } else {
-            "Even volume off: sounds play at their original loudness"
-        }
-        .into();
-        self.save();
-        self.analyze_missing(cx);
-        cx.notify();
-    }
-
-    /// When even volume is on, measure every sound that has no cached gain, off the UI thread.
-    fn analyze_missing(&mut self, cx: &mut Context<Self>) {
-        if !self.config.normalize || self.analyzing {
-            return;
-        }
-        let todo: Vec<(String, PathBuf)> = self
-            .config
-            .sounds
-            .iter()
-            .filter(|s| s.gain.is_none())
-            .map(|s| (s.id.clone(), s.path.clone()))
-            .collect();
-        if todo.is_empty() {
-            return;
-        }
-        self.analyzing = true;
-        self.status = format!("Measuring loudness of {} sound(s)…", todo.len()).into();
-        cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move {
-                    // Undecodable files get unity gain so they are not retried forever.
-                    todo.into_iter()
-                        .map(|(id, path)| (id, audio::measure_gain(&path).unwrap_or(1.0)))
-                        .collect::<Vec<_>>()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                for (id, g) in results {
-                    if let Some(s) = this.config.sounds.iter_mut().find(|s| s.id == id) {
-                        s.gain = Some(g);
-                    }
-                }
-                this.analyzing = false;
-                this.status = "Loudness measured: all sounds play at an even level".into();
-                this.save();
-                // Sounds added while this ran are picked up now.
-                this.analyze_missing(cx);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn stop_all(&mut self, cx: &mut Context<Self>) {
@@ -300,7 +237,6 @@ impl EchopadApp {
         let n = library::add_paths(&mut self.config.sounds, paths);
         self.status = format!("Added {n} sound(s)").into();
         self.save();
-        self.analyze_missing(cx);
         cx.notify();
     }
 
@@ -314,7 +250,6 @@ impl EchopadApp {
         }
         self.status = format!("Added {n} sound(s); watching {}", dir.display()).into();
         self.save();
-        self.analyze_missing(cx);
         cx.notify();
     }
 
@@ -340,7 +275,6 @@ impl EchopadApp {
         if added + removed > 0 {
             self.status = format!("Folder update: +{added} / -{removed} sound(s)").into();
             self.save();
-            self.analyze_missing(cx);
             if removed > 0 {
                 self.register_hotkeys();
                 self.recompute_art();
@@ -1130,13 +1064,6 @@ impl Render for EchopadApp {
             }))
             .child(div().w(px(1.)).h(px(20.)).mx_1().bg(rgb(BORDER)))
             .child(self.volume_bar(cx))
-            .child(self.chip(
-                "normalize".into(),
-                if self.config.normalize { "EVEN VOLUME: ON" } else { "EVEN VOLUME: OFF" }.into(),
-                self.config.normalize,
-                cx,
-                |t, cx| t.toggle_normalize(cx),
-            ))
             .child(div().w(px(1.)).h(px(20.)).mx_1().bg(rgb(BORDER)))
             .child(stop_group);
 

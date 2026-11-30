@@ -5,16 +5,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Decode up to the first minute of `path` and return its loudness gain.
-pub fn measure_gain(path: &Path) -> Result<f32, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let source = Decoder::try_from(file).map_err(|e| e.to_string())?;
-    let channels = u16::from(source.channels()) as usize;
-    let rate = u32::from(source.sample_rate());
-    let limit = rate as usize * channels * 60;
-    Ok(crate::loudness::gain_for(source.take(limit), channels, rate))
-}
-
 pub fn list_outputs() -> Vec<String> {
     let host = cpal::default_host();
     host.output_devices()
@@ -65,13 +55,12 @@ impl Player {
         Ok(Self { sink_handle, active: Arc::new(Mutex::new(vec![])) })
     }
 
-    /// `volume` is the master slider; `gain` is the per-sound loudness correction (1.0 = none).
-    pub fn play(&self, path: &Path, volume: f32, gain: f32) -> Result<Playback, String> {
+    pub fn play(&self, path: &Path, volume: f32) -> Result<Playback, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let source = Decoder::try_from(file).map_err(|e| e.to_string())?;
         let total = source.total_duration();
         let sink = Arc::new(Sink::connect_new(self.sink_handle.mixer()));
-        sink.set_volume(volume * gain);
+        sink.set_volume(volume);
         sink.append(source);
         let mut active = self.active.lock().unwrap();
         active.retain(|s| !s.empty());
